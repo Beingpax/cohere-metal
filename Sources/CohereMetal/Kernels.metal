@@ -1537,17 +1537,16 @@ kernel void sub_conv0(device const float *mel [[buffer(0)]],
                       device const float *w [[buffer(1)]],
                       device const float *b [[buffer(2)]],
                       device half *y [[buffer(3)]],
-                      constant int2 &dims [[buffer(4)]],  // (T, T1)
+                      constant int2 &dims [[buffer(4)]],  // (T, first T1 row)
                       device const float2 *stats [[buffer(5)]],
                       uint3 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]])
 {
     const int c = tid, f0 = tg.y * 4, t = tg.z;
-    if (t >= dims.y) return;
     threadgroup float patch[3][9];
     if (tid < 27) {
         const int dt = tid / 9, df = tid % 9;
-        const int ti = 2 * t + dt - 1, fi = 2 * f0 + df - 1;
+        const int ti = 2 * (t + dims.y) + dt - 1, fi = 2 * f0 + df - 1;
         patch[dt][df] = (ti >= 0 && ti < dims.x && fi >= 0 && fi < 128)
             ? (mel[ti * 128 + fi] - stats[fi].x) * stats[fi].y : 0.0f;
     }
@@ -1571,12 +1570,12 @@ kernel void sub_conv0(device const float *mel [[buffer(0)]],
 
 // Depthwise 3x3 stride-2 conv (weights [9][256]), no activation (pointwise conv after it applies SiLU).
 // Each thread computes 4 frequency outputs to reuse weights and overlapping input columns.
-// x: half [Ti][Fi][256] -> y: half [To][Fi/2][256]. dims = (Ti, To, Fi).
+// x: half [Ti][Fi][256] -> y: half [To][Fi/2][256]. dims = (Ti, To, Fi, left time padding).
 kernel void sub_dw(device const half *x [[buffer(0)]],
                    device const float *w [[buffer(1)]],
                    device const float *b [[buffer(2)]],
                    device half *y [[buffer(3)]],
-                   constant int3 &dims [[buffer(4)]],
+                   constant int4 &dims [[buffer(4)]],
                    uint3 tg [[threadgroup_position_in_grid]],
                    uint tid [[thread_index_in_threadgroup]])
 {
@@ -1590,7 +1589,7 @@ kernel void sub_dw(device const half *x [[buffer(0)]],
     float acc[4] = { bc, bc, bc, bc };
     _Pragma("unroll")
     for (int dt = 0; dt < 3; ++dt) {
-        const int ti = 2 * t + dt - 1;
+        const int ti = 2 * t + dt - dims.w;
         if (ti < 0 || ti >= Ti) continue;
         float row[9];
         _Pragma("unroll")
