@@ -885,8 +885,6 @@ public final class Engine {
 
     enum Epi: Int32 { case store = 0, swiglu = 1, glu = 2, silu = 3, residual = 4, float = 5, argmax = 6 }
 
-    private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
-
     /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned across M3 Ultra, M4 Pro, M5 Pro,
     /// M5 Max, and M5 Ultra via `gemmbench` (fp16 and native Metal 4 int8).
     /// (768, 2304) and (768, 768) unpaired are the residual multiplies. They must never get 16x32/4 or 32x16/4: on
