@@ -54,6 +54,9 @@ public final class Engine {
     static let maxClipSeconds = 35.0
     let maxFrames: Int, maxT1: Int, maxT2: Int, maxT3: Int, maxLen: Int
 
+    // Number of first depthwise output rows per dispatch. Its input tile fits in sub1p's storage.
+    static let subTileRows = 192
+
     // encoder buffers
     let audioBuf, melBuf, melStats, melTw, melBinRange, convW, sub0, sub1, sub1p, sub2, sub2p: MTLBuffer
     let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
@@ -150,20 +153,32 @@ public final class Engine {
         let subDw2WOff = appendTransposed("sub.dw2.w", channels: 256)
         let encDwWOffs = (0..<cfg.encoder.layers).map { appendTransposed("enc.\($0).conv.dw.w", channels: D) }
         convW = device.makeBuffer(bytes: convWeights, length: convWeights.count * 4)!
-        sub0 = bp(max(maxT1 * 64 * 256 * 2, L * maxT3 * 2 * DD * 2))
-        sub1 = bp(maxT2 * 32 * 256 * 2)
-        sub1p = bp(maxT2 * 32 * 256 * 2)
-        sub2 = bp(maxT3 * 16 * 256 * 2)
-        sub2p = bp(maxT3 * 16 * 256 * 2)
-        x = bp(maxT3 * D * 4)
+        // Serial dispatches let each stage reuse the previous stage's scratch. Keep sub0 free
+        // for split-K from the sub2p -> x projection onward, then for the cross-KV transpose.
+        let sub1Bytes = maxT2 * 32 * 256 * 2, sub2Bytes = maxT3 * 16 * 256 * 2
+        let crossBytes = L * maxT3 * 2 * DD * 2
+        let cacheBytes = L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2
+        let tileBytes = (Self.subTileRows * 2 + 1) * 64 * 256 * 2
+        sub0 = bp(max(tileBytes, sub1Bytes, crossBytes, cacheBytes))
+        sub1 = bp(max(sub1Bytes, sub2Bytes, maxT3 * D * 4, crossBytes))
+        sub1p = sub0
+        sub2 = sub1
+        sub2p = bp(max(sub2Bytes, maxT3 * max(F, 3 * D) * 2, cacheBytes))
+
+        // Each block keeps the residual in x and alternates its intermediates between xn and h.
+        x = sub1
         xn = bp(maxT3 * D * 2)
-        h = bp(maxT3 * F * 2)
-        qkv = bp(maxT3 * 3 * D * 2)
-        ah = bp(maxT3 * D * 2)
-        g = bp(maxT3 * D * 2)
-        g2 = bp(maxT3 * D * 2)
-        enc = bp(maxT3 * D * 2)
-        crossKV = bp(L * maxT3 * 2 * DD * 2)
+        h = sub2p
+        qkv = h
+        ah = xn
+        g = h
+        g2 = xn
+        enc = xn
+
+        // The transpose reads sub0 and writes crossKV. Self-attention fills its caches afterwards.
+        crossKV = sub1
+        cacheK = sub0
+        cacheV = sub2p
         let cknW = b(L * cfg.decoder.head_dim * 4)
         for i in 0..<L {
             memcpy(cknW.contents().advanced(by: i * cfg.decoder.head_dim * 4),
@@ -177,8 +192,6 @@ public final class Engine {
         dq = bp(R * DD * 2)
         dh = bp(R * cfg.decoder.ffn * 2)
         logits = bp(cfg.decoder.vocab * 4)
-        cacheK = bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
-        cacheV = bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         tokens = b(maxLen * 4)
         state = b(32)
         indirectArgs = b(16 * 12)
@@ -1258,38 +1271,52 @@ public final class Engine {
         e.dispatchThreadgroups(MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
-    /// The encoder on the GPU: melBuf and melStats in, `enc` out.
-    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
-        let c = cfg.encoder, D = c.dim, F = c.ffn
-        // subsampler
-        var e = pass.begin("sub_conv0")
-        e.setComputePipelineState(encRefs.subConv0)
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(convW, offset: encRefs.subConv0W, index: 1)
-        e.setBuffer(model.buffer, offset: encRefs.subConv0B, index: 2)
-        e.setBuffer(sub0, offset: 0, index: 3)
-        var d2 = SIMD2<Int32>(Int32(T), Int32(T1))
-        e.setBytes(&d2, length: 8, index: 4)
-        e.setBuffer(melStats, offset: 0, index: 5)
-        e.dispatchThreadgroups(MTLSize(width: 1, height: 16, depth: T1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, wOff: Int, bOff: Int) {
-            e = pass.begin("sub_dw")
+    /// The first two convolutions need only a tile of the large 256-channel intermediate.
+    /// Each output at t reads rows 2t-1...2t+1. Recompute the shared row at each seam so that
+    /// only the real beginning and end of the clip are padded with zeros.
+    func encodeSubsampler(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int) {
+        let D = cfg.encoder.dim
+        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, wOff: Int, bOff: Int,
+                firstRow: Int = 0, pad: Int = 1) {
+            let e = pass.begin("sub_dw")
             e.setComputePipelineState(encRefs.subDw)
             e.setBuffer(input, offset: 0, index: 0)
             e.setBuffer(convW, offset: wOff, index: 1)
             e.setBuffer(model.buffer, offset: bOff, index: 2)
-            e.setBuffer(output, offset: 0, index: 3)
-            var d3 = SIMD3<Int32>(Int32(Ti), Int32(To), Int32(Fi))
-            e.setBytes(&d3, length: 16, index: 4)
+            e.setBuffer(output, offset: firstRow * (Fi / 2) * 256 * 2, index: 3)
+            var dims = SIMD4<Int32>(Int32(Ti), Int32(To), Int32(Fi), Int32(pad))
+            e.setBytes(&dims, length: 16, index: 4)
             e.dispatchThreadgroups(MTLSize(width: 1, height: (Fi / 2) / 4, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
-        dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B)
+
+        for start in stride(from: 0, to: T2, by: Self.subTileRows) {
+            let end = min(start + Self.subTileRows, T2)
+            let first = max(0, 2 * start - 1)
+            let count = min(T1, 2 * end) - first
+            let e = pass.begin("sub_conv0")
+            e.setComputePipelineState(encRefs.subConv0)
+            e.setBuffer(melBuf, offset: 0, index: 0)
+            e.setBuffer(convW, offset: encRefs.subConv0W, index: 1)
+            e.setBuffer(model.buffer, offset: encRefs.subConv0B, index: 2)
+            e.setBuffer(sub0, offset: 0, index: 3)
+            var dims = SIMD2<Int32>(Int32(T), Int32(first))
+            e.setBytes(&dims, length: 8, index: 4)
+            e.setBuffer(melStats, offset: 0, index: 5)
+            e.dispatchThreadgroups(MTLSize(width: 1, height: 16, depth: count),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            dw(sub0, sub1, Ti: count, To: end - start, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B,
+               firstRow: start, pad: start == 0 ? 1 : 0)
+        }
         gemm(pass, "gemm silu 256x256", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
         dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, wOff: encRefs.subDw2W, bOff: encRefs.subDw2B)
         gemm(pass, "gemm silu 256x256", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
         gemm(pass, "gemm float \(D)x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
+    }
 
+    /// The encoder on the GPU: melBuf and melStats in, `enc` out.
+    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
+        let c = cfg.encoder, D = c.dim, F = c.ffn
+        encodeSubsampler(pass, T: T, T1: T1, T2: T2, T3: T3)
         var tBytes = Int32(T3)
         for (i, l) in encRefs.layers.enumerated() {
             if skipEncLayers.contains(i) {
@@ -1305,7 +1332,7 @@ public final class Engine {
             gemm(pass, "gemm store \(3 * D)x\(D)", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
             normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
                        qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
-            e = pass.begin("attn_enc")
+            var e = pass.begin("attn_enc")
             e.setComputePipelineState(encRefs.attnEnc)
             e.setBuffer(qkv, offset: 0, index: 0)
             e.setBuffer(ah, offset: 0, index: 1)
