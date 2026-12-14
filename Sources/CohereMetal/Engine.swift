@@ -736,6 +736,8 @@ public final class Engine {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
         guard T >= 2 else { return (T, T3, timing) }
+        let last = try AlignmentHeads.lastCapture(ctc: heads.config.ctc_layer, boundary: heads.config.boundary_layer,
+                                                  layers: encRefs.layers.count)
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
         timing.mel = Date().timeIntervalSince(t0)
@@ -743,7 +745,7 @@ public final class Engine {
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb, profiler: profiler)
         encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads, through: last)
         heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         pass.end()
         cb.commit()
@@ -1348,11 +1350,15 @@ public final class Engine {
     }
 
     /// The encoder on the GPU: melBuf and melStats in, `enc` out.
-    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
+    /// Forced alignment only needs the captured layers. Transcription still needs the normalized final output.
+    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil,
+                       through lastCapture: Int? = nil) {
         let c = cfg.encoder, D = c.dim, F = c.ffn
         encodeSubsampler(pass, T: T, T1: T1, T2: T2, T3: T3)
         var tBytes = Int32(T3)
-        for (i, l) in encRefs.layers.enumerated() {
+        let count = lastCapture.map { $0 + 1 } ?? encRefs.layers.count
+        for i in 0..<count {
+            let l = encRefs.layers[i]
             if skipEncLayers.contains(i) {
                 heads?.capture(pass, layer: i, x: x, rows: T3)
                 continue
@@ -1391,6 +1397,7 @@ public final class Engine {
             gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             heads?.capture(pass, layer: i, x: x, rows: T3)
         }
+        if lastCapture != nil { return }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
     }
 
