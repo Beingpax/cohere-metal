@@ -385,9 +385,19 @@ public final class Engine {
 
     struct GemmMat {
         let wBuf: MTLBuffer, w: Int, b: Int, s: Int  // s >= 0 when weights are int8 (per-row fp32 scales at offset s)
+        let fullM5: Bool
         let opXS, opS, opM, opML, opL, opXL: GemmOp
 
         func pick(_ M: Int) -> GemmOp {
+            // The 2.15B projections on M5 Pro change winners at multiples of 16.
+            if fullM5 {
+                if M <= 48 { return opXS }
+                if M <= 64 { return opS }
+                if M <= 80 { return opM }
+                if M <= 96 { return opML }
+                if M <= 128 { return opL }
+                return opXL
+            }
             if M <= 50 { return opXS }
             if M <= 110 { return opS }
             if M <= 190 { return opM }
@@ -424,8 +434,13 @@ public final class Engine {
         return copy
     }
 
+    // Representative frame counts in GemmMat.pick order. Use the same samples for warmup and dispatch.
+    private var fullM5: Bool { cfg.encoder.dim == 1280 && gpu.profile == .apple10Compact }
+    private var gemmSamples: [Int] { fullM5 ? [38, 61, 75, 93, 120, 400] : [38, 75, 138, 213, 400, 4600] }
+
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
+        let samples = gemmSamples
         func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
@@ -444,7 +459,9 @@ public final class Engine {
             }
             return GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
                            b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
-                           opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213), opL: try makeOp(400), opXL: try makeOp(4600))
+                           fullM5: fullM5,
+                           opXS: try makeOp(samples[0]), opS: try makeOp(samples[1]), opM: try makeOp(samples[2]),
+                           opML: try makeOp(samples[3]), opL: try makeOp(samples[4]), opXL: try makeOp(samples[5]))
         }
         let layers = try (0..<c.layers).map { i in
             let o = "enc.\(i)."
@@ -473,7 +490,7 @@ public final class Engine {
             melStats: try gpu.pipeline("mel_stats"),
             subConv0: try gpu.pipeline("sub_conv0"),
             subDw: try gpu.pipeline("sub_dw"),
-            rmsnorm: try gpu.pipeline("rmsnorm_rows"),
+            rmsnorm: try gpu.pipeline(encoderKernels.rmsnorm),
             qkNormRope: try gpu.pipeline(encoderKernels.rope),
             attnEnc: try gpu.pipeline(encoderKernels.attention),
             dwconvSilu: try gpu.pipeline(encoderKernels.convolution),
@@ -931,6 +948,23 @@ public final class Engine {
             }
 
         case .apple10Compact:
+            // 2.15B on M5 Pro. Use direct GEMMs here. Splitting K changed
+            // decoded tokens on dev-other in both short buckets.
+            if M <= 128 {
+                switch (N, K, paired, isQ8) {
+                case (3840, 1280, _, true) where M <= 96:
+                    return M <= 64 ? (64, 64, 8) : (16, 32, 1)
+                case (1280, 3840, false, true):
+                    return M <= 48 ? (16, 64, 4) : M <= 80 ? (16, 16, 1) : (32, 16, 1)
+                case (1280, 1280, _, true):
+                    return M <= 80 ? (16, 32, 2) : (32, 16, 1)
+                case (1280, 4096, false, false):
+                    return M <= 48 ? (16, 64, 4) : (32, 32, 4)
+                case (16384, 1280, false, false) where M <= 64:
+                    return (64, 64, 8)
+                default: break
+                }
+            }
             if isQ8 {
                 switch (N, K, paired) {
                 case (2304, 768, true):  return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 2) : (16, 128, 4)
@@ -1535,10 +1569,10 @@ public final class Engine {
     }
 
     // Model.check accepts only these two encoder layouts.
-    private var encoderKernels: (rope: String, attention: String, convolution: String) {
+    private var encoderKernels: (rmsnorm: String, rope: String, attention: String, convolution: String) {
         cfg.encoder.dim == 768
-            ? ("qk_norm_rope96", "attn_enc", "dwconv_silu")
-            : ("qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
+            ? ("rmsnorm_rows", "qk_norm_rope96", "attn_enc", "dwconv_silu")
+            : ("rmsnorm_rows1280", "qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
     }
 
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
@@ -1553,7 +1587,7 @@ public final class Engine {
         ]
         for shape in shapes {
             let prefix = shape.q8 ? "gemm_q8" : "gemm"
-            for M in [38, 75, 138, 213, 400, 4600] {
+            for M in gemmSamples {
                 if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, epi: shape.epi) {
                     _ = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                     _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias, 8: shape.q8])
@@ -1563,7 +1597,7 @@ public final class Engine {
                 }
             }
         }
-        for name in ["rmsnorm_rows", encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
+        for name in [encoderKernels.rmsnorm, encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
                      "dec_prep", "dec_self_attn", "dec_self_attn_one",
                      "dec_cross_attn", "dec_next", "dec_embed"] {
