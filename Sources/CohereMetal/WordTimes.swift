@@ -7,7 +7,8 @@ import Foundation
 enum WordTimes {
     /// One chunk's words: (text, start frame, end frame) on the spectrogram frames (10 ms), and what went wrong, if
     /// anything (as transformers' `alignment_error`).
-    static func align(text: String, tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int)
+    static func align(text: String, tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int,
+                      scoreCTC: ([Int]) throws -> Void) throws
         -> (words: [(text: String, start: Int, end: Int)], error: String?)
     {
         let cfg = heads.config
@@ -20,22 +21,16 @@ enum WordTimes {
             return ([], "\(T3) frames are too few for \(labels.count) CTC labels with \(repeats) adjacent repeats, even with each frame split in two.")
         }
 
-        // log-probabilities of just the classes aligned (the labels and the blank), per frame
+        // Every path visits each frame once. Subtracting its log-sum-exp would shift every path by the
+        // same amount, and only the path (no absolute CTC score) is used for timestamps or errors.
+        guard tokenizer.blank == cfg.blank else { throw EngineError.badModel("CTC head and tokenizer disagree on blank") }
         var classes = Array(Set(labels)).sorted()
         classes.append(cfg.blank)
+        try scoreCTC(classes)
         let column = Dictionary(uniqueKeysWithValues: classes.enumerated().map { ($1, $0) })
         let nc = classes.count, frames = T3 * split
-        var lp = [Float](repeating: 0, count: frames * nc)
-        let logits = heads.logits.contents().assumingMemoryBound(to: Float.self)
-        let lse = heads.lse.contents().assumingMemoryBound(to: Float.self)
-        for t in 0..<T3 {
-            let row = logits + t * cfg.classes
-            for (j, c) in classes.enumerated() {
-                let v = row[c] - lse[t]
-                for s in 0..<split { lp[(t * split + s) * nc + j] = v }
-            }
-        }
-        let path = forcedAlign(lp, frames: frames, classes: nc, targets: labels.map { column[$0]! }, blank: nc - 1)
+        let logits = UnsafeBufferPointer(start: heads.logits.contents().assumingMemoryBound(to: Float.self), count: T3 * nc)
+        let path = forcedAlign(logits, frames: frames, classes: nc, targets: labels.map { column[$0]! }, blank: nc - 1, split: split)
         let step = cfg.subsampling / split
         var spans = mergeTokens(path, blank: nc - 1).map { ($0.start * step, $0.end * step) }[...]
 
@@ -80,9 +75,11 @@ enum WordTimes {
 
     static func logSigmoid(_ x: Double) -> Double { min(x, 0) - log1p(exp(-abs(x))) }
 
-    /// torchaudio's `forced_align` (CPU): the most likely CTC path of `targets` through `lp` [frames, classes] (log
-    /// probabilities), as the class of each frame. Ties go the way torchaudio's go. Needs frames >= labels + repeats.
-    static func forcedAlign(_ lp: [Float], frames T: Int, classes C: Int, targets: [Int], blank: Int) -> [Int] {
+    /// torchaudio's `forced_align` (CPU), ties included. Each row of scores supplies `split` consecutive
+    /// frames without duplicating the matrix. Needs frames >= labels + repeats.
+    static func forcedAlign<Scores: RandomAccessCollection>(_ lp: Scores, frames T: Int, classes C: Int, targets: [Int],
+                                                            blank: Int, split: Int = 1) -> [Int]
+        where Scores.Element == Float, Scores.Index == Int {
         let L = targets.count, S = 2 * L + 1
         var alphas = [[Float]](repeating: [Float](repeating: -.infinity, count: S), count: 2)
         var back = [Int8](repeating: -1, count: T * S)
@@ -91,7 +88,7 @@ enum WordTimes {
         var start = T - (L + R) > 0 ? 0 : 1
         var end = S == 1 ? 1 : 2
         for i in start..<end {
-            alphas[0][i] = lp[i % 2 == 0 ? blank : targets[i / 2]]
+            alphas[0][i] = lp[lp.startIndex + (i % 2 == 0 ? blank : targets[i / 2])]
         }
         for t in 1..<T {
             if T - t <= L + R {
@@ -105,7 +102,7 @@ enum WordTimes {
             var startLoop = start
             let cur = t % 2, prev = 1 - cur
             for j in 0..<S { alphas[cur][j] = -.infinity }
-            let row = t * C
+            let row = lp.startIndex + (t / split) * C
             if start == 0 {
                 alphas[cur][0] = alphas[prev][0] + lp[row + blank]
                 back[t * S] = 0

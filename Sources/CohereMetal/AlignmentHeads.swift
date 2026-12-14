@@ -19,13 +19,14 @@ final class AlignmentHeads {
     let config: Config
     private let model: Model
     private let library: MTLLibrary
-    private let capturePipe, lsePipe, expandPipe, melColsPipe, statsPartialPipe, statsFinalPipe, normColsPipe, geluPipe,
+    private let capturePipe, expandPipe, melColsPipe, statsPartialPipe, statsFinalPipe, normColsPipe, geluPipe,
                 classifyPipe: MTLComputePipelineState
 
     // GPU buffers, sized for the longest chunk the engine transcribes
     private let h8, h18, encProj, hb, cols, g, gh, partial, stats: MTLBuffer
-    /// Word timestamp head: logits [frames, classes] and each frame's log-sum-exp, read on the CPU.
-    let logits, lse: MTLBuffer
+    private let ctcRows: MTLBuffer
+    /// Word timestamp head: [encoder frames, selected classes], read on the CPU.
+    let logits: MTLBuffer
     /// Word boundary head: (start, end) logits per spectrogram frame, read on the CPU.
     let bounds: MTLBuffer
 
@@ -45,7 +46,10 @@ final class AlignmentHeads {
             throw EngineError.badModel("this export has no word timestamp heads; run tools/export.py again")
         }
         guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations.count == 4,
-              model.config.mel.bins == 128 else {
+              model.config.mel.bins == 128, align.classes > 0, (0..<align.classes).contains(align.blank),
+              model.entries["align.ctc.w"]?.shape == [align.classes, model.config.encoder.dim],
+              model.entries["align.ctc.w"]?.dtype == "f16",
+              model.entries["align.ctc.b"]?.shape == [align.classes], model.entries["align.ctc.b"]?.dtype == "f32" else {
             throw EngineError.badModel("the word timestamp heads have a shape the kernels don't expect")
         }
         config = align
@@ -58,7 +62,6 @@ final class AlignmentHeads {
             try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
         }
         capturePipe = try pipe("align_capture")
-        lsePipe = try pipe("align_lse")
         expandPipe = try pipe("align_expand")
         melColsPipe = try pipe("align_mel_cols")
         statsPartialPipe = try pipe("align_stats_partial")
@@ -85,8 +88,10 @@ final class AlignmentHeads {
         func priv(_ n: Int) -> MTLBuffer { device.makeBuffer(length: max(n, 16), options: .storageModePrivate)! }
         h8 = priv(maxT3 * D * 2)
         h18 = priv(maxT3 * D * 2)
-        logits = shared(maxT3 * align.classes * 4)
-        lse = shared(maxT3 * 4)
+        // A feasible path can use at most two labels per encoder frame (WordTimes splits once), plus blank.
+        let maxClasses = 2 * maxT3 + 1
+        ctcRows = shared(maxClasses * (D * 2 + 4))
+        logits = shared(maxT3 * maxClasses * 4)
         encProj = priv(maxT3 * H * 4)
         hb = priv(maxFrames * H * 4)
         cols = priv(maxFrames * H * align.kernel * 2)
@@ -128,45 +133,54 @@ final class AlignmentHeads {
         e.dispatchThreads(MTLSize(width: Int(n4), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
-    /// Both heads, for a chunk of `T` spectrogram frames and `T3` encoder frames, after the encoder (and `capture`), in
-    /// the same pass: their outputs are ready once the chunk's encoder command buffer completes. `mel` is the raw
-    /// log-mel [T, 128] and `melStats` its per-bin (mean, 1 / (std + eps)). (A second command queue that ran them
-    /// alongside the decoder was no faster on short clips and slower on long ones.)
-    func encode(_ pass: Pass, T: Int, T3: Int, mel: MTLBuffer, melStats: MTLBuffer) {
-        let D = model.config.encoder.dim, H = config.hidden, C = config.classes
-        let w = model.buffer
-        func gemm(_ label: String, _ choice: (small: Gemm, large: Gemm), x: MTLBuffer, w wOff: Int, b bOff: Int, out: MTLBuffer,
-                  M: Int, N: Int, K: Int) {
-            let g = M <= 200 ? choice.small : choice.large
-            var params = (Int32(M), Int32(N), Int32(K), Float(1))
-            let e = pass.begin(label)
-            e.setComputePipelineState(g.pipeline)
-            e.setBuffer(x, offset: 0, index: 0)
-            e.setBuffer(w, offset: wOff, index: 1)
-            e.setBuffer(w, offset: bOff, index: 2)
-            e.setBuffer(out, offset: 0, index: 3)
-            e.setBytes(&params, length: 16, index: 4)
-            e.dispatchThreadgroups(MTLSize(width: (N + g.tn - 1) / g.tn, height: (M + g.tm - 1) / g.tm, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: 32 * g.sgs, height: 1, depth: 1))
+    private func gemm(_ pass: Pass, _ label: String, _ choice: (small: Gemm, large: Gemm), x: MTLBuffer,
+                      weights: MTLBuffer, w: Int, b: Int, out: MTLBuffer, M: Int, N: Int, K: Int) {
+        let g = M <= 200 ? choice.small : choice.large
+        var params = (Int32(M), Int32(N), Int32(K), Float(1))
+        let e = pass.begin(label)
+        e.setComputePipelineState(g.pipeline)
+        e.setBuffer(x, offset: 0, index: 0)
+        e.setBuffer(weights, offset: w, index: 1)
+        e.setBuffer(weights, offset: b, index: 2)
+        e.setBuffer(out, offset: 0, index: 3)
+        e.setBytes(&params, length: 16, index: 4)
+        e.dispatchThreadgroups(MTLSize(width: (N + g.tn - 1) / g.tn, height: (M + g.tm - 1) / g.tm, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 32 * g.sgs, height: 1, depth: 1))
+    }
+
+    /// Once the transcript is known, gather just its rows and biases from the mapped weights. Keep the full
+    /// head's fp16 inputs, fp32 accumulation and tile sizes so each selected logit is computed the same way.
+    func encodeCTC(_ pass: Pass, classes: [Int], T3: Int) throws {
+        let D = model.config.encoder.dim, rowBytes = D * 2, count = classes.count
+        guard T3 > 0, T3 <= h8.length / rowBytes, count > 0, count <= 2 * T3 + 1,
+              classes.allSatisfy({ (0..<config.classes).contains($0) }) else {
+            throw EngineError.badModel("invalid CTC rows for the word timestamp head")
         }
+        let source = model.buffer.contents()
+        let biases = source.advanced(by: ctcB).assumingMemoryBound(to: Float.self)
+        let rows = ctcRows.contents()
+        let biasOffset = count * rowBytes
+        let selectedBiases = rows.advanced(by: biasOffset).assumingMemoryBound(to: Float.self)
+        for (i, id) in classes.enumerated() {
+            memcpy(rows.advanced(by: i * rowBytes), source.advanced(by: ctcW + id * rowBytes), rowBytes)
+            selectedBiases[i] = biases[id]
+        }
+        gemm(pass, "align ctc", ctcGemm, x: h8, weights: ctcRows, w: 0, b: biasOffset, out: logits, M: T3, N: count, K: D)
+    }
+
+    /// The boundary head runs in the encoder pass. `mel` is the raw log-mel [T, 128] and `melStats` its per-bin
+    /// (mean, 1 / (std + eps)). The CTC head uses the same pass's captured h8 later, after decoding.
+    func encode(_ pass: Pass, T: Int, T3: Int, mel: MTLBuffer, melStats: MTLBuffer) {
+        let D = model.config.encoder.dim, H = config.hidden
+        let w = model.buffer
         func grid(_ e: MTLComputeCommandEncoder, _ width: Int, _ height: Int) {
             e.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
                               threadsPerThreadgroup: MTLSize(width: min(width, 64), height: 4, depth: 1))
         }
 
-        // word timestamp (CTC) head
-        gemm("align ctc", ctcGemm, x: h8, w: ctcW, b: ctcB, out: logits, M: T3, N: C, K: D)
-        var e = pass.begin("align lse")
-        e.setComputePipelineState(lsePipe)
-        e.setBuffer(logits, offset: 0, index: 0)
-        e.setBuffer(lse, offset: 0, index: 1)
-        var classes = Int32(C)
-        e.setBytes(&classes, length: 4, index: 2)
-        e.dispatchThreadgroups(MTLSize(width: T3, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
         // word boundary head: the projector
-        gemm("align boundary", encGemm, x: h18, w: encW, b: encB, out: encProj, M: T3, N: H, K: D)
-        e = pass.begin("align boundary")
+        gemm(pass, "align boundary", encGemm, x: h18, weights: w, w: encW, b: encB, out: encProj, M: T3, N: H, K: D)
+        var e = pass.begin("align boundary")
         e.setComputePipelineState(expandPipe)
         e.setBuffer(encProj, offset: 0, index: 0)
         e.setBuffer(w, offset: sub, index: 1)
@@ -182,7 +196,7 @@ final class AlignmentHeads {
         var frames = Int32(T)
         e.setBytes(&frames, length: 4, index: 3)
         grid(e, 5 * 128, T)
-        gemm("align boundary", melGemm, x: cols, w: melW, b: melB, out: hb, M: T, N: H, K: 5 * 128)
+        gemm(pass, "align boundary", melGemm, x: cols, weights: w, w: melW, b: melB, out: hb, M: T, N: H, K: 5 * 128)
 
         // the residual blocks
         let groups = (T * H + 4095) / 4096
@@ -212,7 +226,7 @@ final class AlignmentHeads {
             var td = SIMD2<Int32>(Int32(T), Int32(block.dilation))
             e.setBytes(&td, length: 8, index: 5)
             grid(e, 5 * H / 4, T)
-            gemm("align boundary", convGemm, x: cols, w: block.convW, b: block.convB, out: g, M: T, N: H, K: 5 * H)
+            gemm(pass, "align boundary", convGemm, x: cols, weights: w, w: block.convW, b: block.convB, out: g, M: T, N: H, K: 5 * H)
             e = pass.begin("align boundary")
             e.setComputePipelineState(geluPipe)
             e.setBuffer(g, offset: 0, index: 0)
@@ -220,7 +234,7 @@ final class AlignmentHeads {
             var n4 = UInt32(T * H / 4)
             e.setBytes(&n4, length: 4, index: 2)
             e.dispatchThreads(MTLSize(width: Int(n4), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            gemm("align boundary", pwGemm, x: gh, w: block.pwW, b: block.pwB, out: hb, M: T, N: H, K: H)
+            gemm(pass, "align boundary", pwGemm, x: gh, weights: w, w: block.pwW, b: block.pwB, out: hb, M: T, N: H, K: H)
         }
         e = pass.begin("align boundary")
         e.setComputePipelineState(classifyPipe)
