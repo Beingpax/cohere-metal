@@ -240,6 +240,10 @@ template [[host_name("gemm_q8_8x64_4")]] kernel void gemm_q8<8, 64, 4>(device co
     device const float *, device void *, constant GemmParams &, device const float *, uint2);
 template [[host_name("gemm_q8_8x128_4")]] kernel void gemm_q8<8, 128, 4>(device const half *, device const int8_t *,
     device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x16_1")]] kernel void gemm_q8<16, 16, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x16_1")]] kernel void gemm_q8<32, 16, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
 template [[host_name("gemm_q8_16x32_1")]] kernel void gemm_q8<16, 32, 1>(device const half *, device const int8_t *,
     device const float *, device void *, constant GemmParams &, device const float *, uint2);
 template [[host_name("gemm_q8_16x64_2")]] kernel void gemm_q8<16, 64, 2>(device const half *, device const int8_t *,
@@ -497,26 +501,28 @@ struct NormParams {
     float eps;
 };
 
-kernel void rmsnorm_rows(device const float *x [[buffer(0)]],
-                         device const float *w [[buffer(1)]],
-                         device half *y [[buffer(2)]],
-                         constant NormParams &p [[buffer(3)]],
-                         uint row [[threadgroup_position_in_grid]],
-                         uint tid [[thread_position_in_threadgroup]],
-                         uint tpg [[threads_per_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]])
+// Specialize separately so Nano keeps its three-vector register footprint.
+template <int Vectors>
+kernel void rmsnorm_rows_t(device const float *x [[buffer(0)]],
+                           device const float *w [[buffer(1)]],
+                           device half *y [[buffer(2)]],
+                           constant NormParams &p [[buffer(3)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           uint tpg [[threads_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]])
 {
     const int D4 = p.D >> 2;
     device const float4 *xr4 = (device const float4 *)(x + row * p.D);
     device const float4 *w4 = (device const float4 *)w;
     device half4 *yr4 = (device half4 *)(y + row * p.D);
-    if (tpg == 64 && D4 == 192) {
+    if (tpg == 64 && D4 == 64 * Vectors) {
         threadgroup float part[2];
-        float4 xv[3];
+        float4 xv[Vectors];
         float ss = 0;
         _Pragma("unroll")
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < Vectors; ++i) {
             xv[i] = xr4[tid + 64 * i];
             ss += dot(xv[i], xv[i]);
         }
@@ -525,7 +531,7 @@ kernel void rmsnorm_rows(device const float *x [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float r = rsqrt((part[0] + part[1]) / p.D + p.eps);
         _Pragma("unroll")
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < Vectors; ++i) {
             const int idx = tid + 64 * i;
             yr4[idx] = half4(xv[i] * (r * w4[idx]));
         }
@@ -549,6 +555,11 @@ kernel void rmsnorm_rows(device const float *x [[buffer(0)]],
     const float r = rsqrt(part[0] / p.D + p.eps);
     for (int i = tid; i < D4; i += tpg) yr4[i] = half4(xr4[i] * (r * w4[i]));
 }
+
+template [[host_name("rmsnorm_rows")]] kernel void rmsnorm_rows_t<3>(
+    device const float *, device const float *, device half *, constant NormParams &, uint, uint, uint, uint, uint);
+template [[host_name("rmsnorm_rows1280")]] kernel void rmsnorm_rows_t<5>(
+    device const float *, device const float *, device half *, constant NormParams &, uint, uint, uint, uint, uint);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Matrix-vector products for the decoder: y[v][N] = W[N, K] · x[v][K] for the M (<= NV) rows v of a step, over quantised
