@@ -20,7 +20,7 @@ cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
   cohere-metal bench <audio> [n] [--compact <dir>]   times n runs of one file (default 20); --timestamps times them with word times
-  cohere-metal membench <audio> [--compact <dir>]    memory in use after loading and after one transcription
+  cohere-metal membench <audio> [--timestamps | --compact <dir>]    memory after loading and after one transcription
   cohere-metal profile <audio>         GPU time per kernel (one compute pass each, so slower than a real run)
   cohere-metal tsbench --manifest m.jsonl   time with and without --timestamps, clip by clip, alternating
   cohere-metal calibrate --manifest m.jsonl --out <dir> [--limit 160]
@@ -580,6 +580,7 @@ do {
         }
         let m0 = memStats()
         if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
+            if timestamps { fail("--timestamps needs the standard Nano bundle; leave out --compact") }
             let t0 = Date()
             let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
             let loadS = Date().timeIntervalSince(t0)
@@ -598,11 +599,12 @@ do {
         let m1 = memStats()
         let wav = args.count > 1 ? args[1] : "bench/data/long.wav"
         let audio = try readAudio(wav)
-        let (_, t) = try engine.transcribe(audio, mode: mode, language: language)
+        let result = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
         let m2 = memStats()
         let gpuMB = Double(engine.device.currentAllocatedSize) / 1048576.0
         print(String(format: "membench: load=%.2fs | pre: phys=%.1f MB rss=%.1f MB | post-load: phys=%.1f MB rss=%.1f MB | post-long: phys=%.1f MB rss=%.1f MB | Metal GPU=%.1f MB | wall=%.1f ms",
-                     loadS, m0.physMB, m0.rssMB, m1.physMB, m1.rssMB, m2.physMB, m2.rssMB, gpuMB, t.total * 1000))
+                     loadS, m0.physMB, m0.rssMB, m1.physMB, m1.rssMB, m2.physMB, m2.rssMB, gpuMB,
+                     (result.timing.total + result.alignSeconds) * 1000))
 
     default:
         print(usage)

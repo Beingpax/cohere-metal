@@ -156,7 +156,7 @@ await transcriber.stopKeepingWarm()
 
 ## Word timestamps
 
-The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
+The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. Both heads read the same encoder pass. Following Whisper Notes’ approach, the CTC head scores only the transcript’s distinct labels and the blank. Forced alignment already knows the labels. When transcribing, the engine saves the CTC input and scores it once the text is ready.
 
 ```bash
 .build/release/cohere-metal transcribe --timestamps meeting.m4a   # JSON: {"text", "words": [{"text", "start", "end"}, ...]}

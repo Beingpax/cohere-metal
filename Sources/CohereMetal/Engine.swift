@@ -689,7 +689,7 @@ public final class Engine {
     }
 
     /// One chunk's text, its timing, and whether the decoder ran to its length cap without an end token.
-    /// `heads`: also run the word timestamp heads on this chunk's encoder pass (their outputs are read after it returns).
+    /// `heads`: capture the CTC input and run the boundary head. CTC scoring waits for the decoded text.
     /// They read encoder blocks 8 and 18, which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
     func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
         -> (String, Timing, Bool) {
@@ -732,10 +732,10 @@ public final class Engine {
     /// `timing.encoder` is the wall-clock time of that pass, from the first command encoded to the GPU finishing, so
     /// `timing.total` is the whole call as the caller waits for it (as it is for a transcription, where the decoder's
     /// share holds the time off the GPU). `timing.cpuEncode` is the part of it spent encoding and submitting commands.
-    func encodeForAlignment(_ audio: ArraySlice<Float>, heads: AlignmentHeads) throws -> (T: Int, T3: Int, timing: Timing) {
+    func encodeForAlignment(_ audio: ArraySlice<Float>, heads: AlignmentHeads, classes: [Int]) throws -> Timing {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return (T, T3, timing) }
+        guard T >= 2 else { return timing }
         let last = try AlignmentHeads.lastCapture(ctc: heads.config.ctc_layer, boundary: heads.config.boundary_layer,
                                                   layers: encRefs.layers.count)
         let t0 = Date()
@@ -747,13 +747,14 @@ public final class Engine {
         encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
         encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads, through: last)
         heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
+        try heads.encodeCTC(pass, classes: classes, T3: T3)
         pass.end()
         cb.commit()
         timing.cpuEncode = Date().timeIntervalSince(t1)
         cb.waitUntilCompleted()
         if let error = cb.error { throw error }
         timing.encoder = Date().timeIntervalSince(t1)
-        return (T, T3, timing)
+        return timing
     }
 
     /// The decoder over one chunk's encoder output in `cross` (T3 rows): `prefix` encodes anything that must run first

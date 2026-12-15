@@ -66,20 +66,18 @@ extension Engine {
         if alignment == nil {
             alignment = (try AlignmentHeads(gpu: gpu, model: model), try AlignmentTokenizer(folder: model.folder))
         }
-        let (heads, tokenizer) = alignment!
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Engine.peakAmplitude(audio[...]) >= Engine.silencePeakThreshold else {
             return ([], Timing(), 0, nil)
         }
-        let (T, T3, timing) = try encodeForAlignment(audio[...], heads: heads)
-        guard T >= 2 else { return ([], timing, 0, nil) }
-        let start = Date()
-        let (timed, error) = WordTimes.align(text: text, tokenizer: tokenizer, heads: heads, T: T, T3: T3)
-        let alignSeconds = Date().timeIntervalSince(start)
-        let hop = model.config.mel.hop
-        func seconds(_ frame: Int) -> Double { (Double(frame * hop) / 16000 * 100).rounded() / 100 }
-        let words = timed.map { Word(text: $0.text, start: seconds($0.start), end: seconds($0.end)) }
-        return (words, timing, alignSeconds, error)
+        let (T, _, _, T3) = frames(audio.count)
+        guard T >= 2 else { return ([], Timing(), 0, nil) }
+        var out = Timed()
+        try timeWords(text, T: T, T3: T3, offset: 0, into: &out) { classes in
+            // The transcript is already known, so both heads can run in the encoder pass.
+            try encodeForAlignment(audio[...], heads: alignment!.heads, classes: classes)
+        }
+        return (out.words, out.timing, out.alignSeconds, out.errors.first)
     }
 
     private struct Timed {
@@ -92,9 +90,8 @@ extension Engine {
     private func timeChunk(_ chunk: ArraySlice<Float>, mode: Mode, language: String, offset: Int, depth: Int,
                            into out: inout Timed) throws {
         guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { return }
-        let (heads, tokenizer) = alignment!
         let hop = model.config.mel.hop
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language, heads: heads)
+        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language, heads: alignment!.heads)
         out.timing.add(t)
         if needsRecovery(chunk, text: text, hitCap: hitCap, depth: depth) {
             let cut = Engine.quietMidpoint(chunk, win: model.config.mel.min_energy_window)
@@ -103,14 +100,40 @@ extension Engine {
                           offset: offset + (cut - chunk.startIndex) / hop, depth: depth + 1, into: &out)
             return
         }
-        let T = chunk.count / hop
+        let (T, _, _, T3) = frames(chunk.count)
         guard !text.isEmpty && T >= 2 else { return }
+        try timeWords(text, T: T, T3: T3, offset: offset, into: &out) { classes in
+            // The boundary head ran with the encoder. Only the CTC rows depend on the decoded text.
+            var timing = Timing()
+            let submit = Date()
+            let cb = gpu.queue.makeCommandBuffer()!
+            let pass = Pass(cb, profiler: profiler)
+            try alignment!.heads.encodeCTC(pass, classes: classes, T3: T3)
+            pass.end()
+            cb.commit()
+            timing.cpuEncode = Date().timeIntervalSince(submit)
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+            timing.encoder = Date().timeIntervalSince(submit)
+            return timing
+        }
+        out.texts.append(text)
+    }
+
+    /// Keep both heads in encoder time and charge only tokenization and path finding to CPU alignment.
+    private func timeWords(_ text: String, T: Int, T3: Int, offset: Int, into out: inout Timed,
+                           scoreCTC: ([Int]) throws -> Timing) throws {
+        let (heads, tokenizer) = alignment!
+        let hop = model.config.mel.hop
         let start = Date()
-        let (timed, error) = WordTimes.align(text: text, tokenizer: tokenizer, heads: heads, T: T, T3: (T + 7) / 8)
+        var gpuTime = Timing()
+        let (timed, error) = try WordTimes.align(text: text, tokenizer: tokenizer, heads: heads, T: T, T3: T3) { classes in
+            gpuTime = try scoreCTC(classes)
+        }
+        out.timing.add(gpuTime)
         func seconds(_ frame: Int) -> Double { (Double((offset + frame) * hop) / 16000 * 100).rounded() / 100 }
         out.words += timed.map { Word(text: $0.text, start: seconds($0.start), end: seconds($0.end)) }
         if let error { out.errors.append(error) }
-        out.alignSeconds += Date().timeIntervalSince(start)
-        out.texts.append(text)
+        out.alignSeconds += Date().timeIntervalSince(start) - gpuTime.total
     }
 }
