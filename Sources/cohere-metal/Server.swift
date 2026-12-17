@@ -7,6 +7,7 @@ import Foundation
 enum HTTPServer {
     static let maxBodyBytes = 64 * 1024 * 1024  // 64 MiB
     static let requestSeconds = 60.0             // to receive one whole request, headers and body
+    static let headerSeconds = 5.0               // to receive its headers: a silent connection holds up every other
 
     static func run(engine: Engine, host: String, port: UInt16, defaultLanguage: String, defaultMode: Engine.Mode) throws -> Never {
         signal(SIGPIPE, SIG_IGN)
@@ -65,7 +66,7 @@ enum HTTPServer {
             }
             var tv = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            handleConnection(fd: fd, engine: engine, defaultLanguage: defaultLanguage, defaultMode: defaultMode)
+            handleConnection(fd: fd, loopback: bindHost.hasPrefix("127."), engine: engine, defaultLanguage: defaultLanguage, defaultMode: defaultMode)
             close(fd)
         }
     }
@@ -80,8 +81,12 @@ enum HTTPServer {
         let body: Data
     }
 
-    private static func handleConnection(fd: Int32, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
+    private static func handleConnection(fd: Int32, loopback: Bool, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
         guard let req = readRequest(fd: fd) else { return }
+        if let refusal = webPageRefusal(req.headers, loopback: loopback) {
+            sendError(fd: fd, status: 403, message: refusal)
+            return
+        }
         switch (req.method, req.path) {
         case ("GET", "/health"):
             sendJSON(fd: fd, status: 200, object: [
@@ -117,6 +122,16 @@ enum HTTPServer {
                 sendError(fd: fd, status: 404, message: "unknown endpoint \(req.path)")
             }
         }
+    }
+
+    /// Why a request looks like a web page's, or nil. Any site open in a browser on this Mac can reach a local port, and
+    /// there is no password to stop it. A page's POST always carries Origin. A page whose own domain is pointed at this
+    /// Mac (DNS rebinding) counts as same-origin, but still sends its domain as Host; that is checked only on a loopback
+    /// address, since on a network the server may be reached by name.
+    private static func webPageRefusal(_ headers: [String: String], loopback: Bool) -> String? {
+        if headers["origin"] != nil { return "requests from web pages are not accepted" }
+        guard loopback, let host = headers["host"]?.split(separator: ":").first?.lowercased() else { return nil }
+        return host == "localhost" || host.hasPrefix("127.") && inet_addr(host) != INADDR_NONE ? nil : "unknown host '\(host)'"
     }
 
     private static func handleTranscribe(fd: Int32, req: Request, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
@@ -289,7 +304,8 @@ enum HTTPServer {
     }
 
     private static func guessExtension(data: Data, contentType: String, filename: String?, formatHint: String?) -> String {
-        if let hint = formatHint, !hint.isEmpty { return hint }
+        // It names a temporary file, so nothing that could be read as a path.
+        if let hint = formatHint, !hint.isEmpty, hint.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) { return hint }
         if let filename {
             let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
             if !ext.isEmpty { return ext }
@@ -331,10 +347,10 @@ enum HTTPServer {
         let sep = Data("\r\n\r\n".utf8)
         var chunk = [UInt8](repeating: 0, count: 16384)
         var headerEnd: Range<Data.Index>?
-        let deadline = Date(timeIntervalSinceNow: requestSeconds)
+        let deadline = Date(timeIntervalSinceNow: requestSeconds), headerDeadline = Date(timeIntervalSinceNow: headerSeconds)
         while headerEnd == nil {
-            guard let n = receive(fd, &chunk, chunk.count, before: deadline) else {
-                sendError(fd: fd, status: 408, message: "the request took longer than \(Int(requestSeconds)) s to arrive")
+            guard let n = receive(fd, &chunk, chunk.count, before: headerDeadline) else {
+                sendError(fd: fd, status: 408, message: "the request headers took longer than \(Int(headerSeconds)) s to arrive")
                 return nil
             }
             if n <= 0 {
@@ -517,6 +533,7 @@ enum HTTPServer {
         switch status {
         case 200: "OK"
         case 400: "Bad Request"
+        case 403: "Forbidden"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 411: "Length Required"
