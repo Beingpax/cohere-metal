@@ -2,8 +2,7 @@ import Foundation
 import Metal
 
 final class CompactBeamState {
-    static let maxBeams = 4
-    static let numSlots = 8
+    static let maxBeams = Engine.BeamState.maxBeams
     let headFloat: CompactEngine.PackedDecMat
     let decNextMarginQ4: MTLComputePipelineState
     let copyKVBeam: MTLComputePipelineState
@@ -29,23 +28,14 @@ final class CompactBeamState {
         decNextMarginQ4 = try gpu.device.makeComputePipelineState(function: engine.compactLib.makeFunction(name: "dec_next_margin_q4")!)
         copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
-        var isWord = [UInt8](repeating: 1, count: dc.vocab)
-        let vocabURL = engine.folder.appendingPathComponent("vocab.json")
-        if let data = try? Data(contentsOf: vocabURL),
-           let pieces = try? JSONDecoder().decode([String].self, from: data) {
-            for (i, s) in pieces.enumerated() where i < dc.vocab {
-                if i == engine.cfg.eos { isWord[i] = 1; continue }
-                let hasAlnum = s.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-                isWord[i] = hasAlnum ? 1 : 0
-            }
-        }
+        let isWord = engine.detok.wordMask(vocab: dc.vocab, eos: engine.cfg.eos)
         let dev = gpu.device
         isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
         logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
         marginsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
         let kvBytes = dc.layers * dc.kv_heads * engine.maxLen * dc.head_dim * 2
-        beamK = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
-        beamV = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
+        beamK = Engine.BeamState.cacheSlots(reusing: engine.cacheK, bytes: kvBytes)
+        beamV = Engine.BeamState.cacheSlots(reusing: engine.cacheV, bytes: kvBytes)
         beamLogits = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)! }
         beamTokens = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)! }
         beamState = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: 32, options: .storageModeShared)! }
@@ -53,20 +43,32 @@ final class CompactBeamState {
 }
 
 extension CompactEngine {
-    /// Word-only uncertainty-gated length-normalized micro-beam search on CompactEngine (requires q4_g32 decoder).
-    public func transcribeBeam(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en",
-                               beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8) throws -> Engine.BeamResult {
+    /// Builds the beam search's pipelines and buffers, which the first `transcribeBeam` call builds otherwise.
+    public func prepareBeamSearch() throws {
         if beamState == nil { beamState = try CompactBeamState(engine: self) }
+    }
+
+    /// Word-only uncertainty-gated length-normalized micro-beam search on CompactEngine (requires q4_g32 decoder).
+    /// `maxBeamTokens` and `isCancelled` work as in `Engine.transcribeBeam`.
+    public func transcribeBeam(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en",
+                               beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
+                               maxBeamTokens: Int? = nil, isCancelled: () -> Bool = { false }) throws -> Engine.BeamResult {
+        try prepareBeamSearch()
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = [], greedyTexts: [String] = []
         var minMargin: Float = 1e9, anyBeam = false
         var totalTiming = Engine.Timing()
+        var tokens = 0
+        var reachedEnd = true
         for chunk in chunks {
             guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
-            let r = try transcribeChunkBeam(chunk, mode: mode, language: language,
-                                            beamWidth: beamWidth, marginTau: marginTau, lengthAlpha: lengthAlpha)
+            if isCancelled() { throw CancellationError() }
+            let r = try transcribeChunkBeam(chunk, mode: mode, language: language, beamWidth: beamWidth, marginTau: marginTau,
+                                            lengthAlpha: lengthAlpha, maxBeamTokens: maxBeamTokens, isCancelled: isCancelled)
             totalTiming.add(r.timing)
+            tokens += r.tokens
+            reachedEnd = reachedEnd && r.reachedEnd
             if !r.text.isEmpty { texts.append(r.text) }
             if !r.greedyText.isEmpty { greedyTexts.append(r.greedyText) }
             if r.minMargin < minMargin { minMargin = r.minMargin }
@@ -74,7 +76,7 @@ extension CompactEngine {
         }
         let sep = Engine.separator(language)
         return Engine.BeamResult(text: texts.joined(separator: sep), greedyText: greedyTexts.joined(separator: sep),
-                                 minMargin: minMargin, didBeam: anyBeam, timing: totalTiming)
+                                 minMargin: minMargin, didBeam: anyBeam, timing: totalTiming, tokens: tokens, reachedEnd: reachedEnd)
     }
 
     private func encodeGreedyMarginSteps(_ sp: Pass, bs: CompactBeamState, count: Int, S: Int, firstRows: Int) {
@@ -221,11 +223,13 @@ extension CompactEngine {
         return (0..<k).map { (topIds[$0], Double(topVals[$0]) - lse) }
     }
 
-    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String,
-                                     beamWidth: Int, marginTau: Float, lengthAlpha: Double) throws -> Engine.BeamResult {
+    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String, beamWidth: Int, marginTau: Float,
+                                     lengthAlpha: Double, maxBeamTokens: Int?, isCancelled: () -> Bool) throws -> Engine.BeamResult {
         var timing = Engine.Timing()
         let T = audio.count / cfg.mel.hop
-        guard T >= 2 else { return Engine.BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing) }
+        guard T >= 2 else {
+            return Engine.BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing, tokens: 0, reachedEnd: true)
+        }
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported lang \(language)") }
         let bs = beamState!
         let B = min(max(beamWidth, 1), CompactBeamState.maxBeams)
@@ -238,13 +242,15 @@ extension CompactEngine {
         let mPtr = bs.marginsBuf.contents().assumingMemoryBound(to: Float.self)
         for i in 0..<maxLen { mPtr[i] = 1e9 }
 
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirect()
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
+        var cancelled = false
         while encodedSteps < maxSteps && st[1] == 0 {
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
             if st[1] != 0 { break }
+            if isCancelled() { cancelled = true; break }
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let sp = Pass(cbStep, profiler: nil)
@@ -256,6 +262,7 @@ extension CompactEngine {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
+        if cancelled { throw CancellationError() }
 
         let count = Int(st[0]) + 2
         let endIdx = min(count, maxLen)
@@ -269,7 +276,8 @@ extension CompactEngine {
 
         if minMargin >= marginTau || B <= 1 {
             timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
-            return Engine.BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing)
+            return Engine.BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing,
+                                     tokens: greedyIds.count, reachedEnd: greedyIds.last == cfg.eos)
         }
 
         // Uncertain word detected -> Beam-B directly over already-computed crossKV!
@@ -298,7 +306,7 @@ extension CompactEngine {
                 let slot: Int
                 if idx == 0 { slot = 0 }
                 else {
-                    slot = (0..<CompactBeamState.numSlots).first(where: { !usedSlots.contains($0) })!
+                    slot = (0..<CompactBeamState.maxBeams).first(where: { !usedSlots.contains($0) })!
                     usedSlots.insert(slot)
                     pendingCopies.append((0, slot, prompt.count))
                 }
@@ -306,10 +314,12 @@ extension CompactEngine {
             }
         }
 
-        let maxBeamSteps = min(maxSteps, max(greedyIds.count + 24, 32))
+        // Each step adds one token to a beam that holds one after the first expansion.
+        let maxBeamSteps = min(maxSteps, maxBeamTokens.map { max($0 - 1, 0) } ?? max(greedyIds.count + 24, 32))
         var step = 0
         let dc = cfg.decoder
         while !active.isEmpty && step < maxBeamSteps {
+            if isCancelled() { throw CancellationError() }
             let pos = prompt.count + step
             let cbB = gpu.queue.makeCommandBuffer()!
             let passB = Pass(cbB, profiler: nil)
@@ -365,7 +375,7 @@ extension CompactEngine {
                     assignedReuse.insert(c.parentSlot)
                     nextActive.append(ActiveBeam(tokens: c.tokens, logP: c.logP, slot: c.parentSlot))
                 } else {
-                    let freeSlot = (0..<CompactBeamState.numSlots).first(where: { !busySlots.contains($0) })!
+                    let freeSlot = (0..<CompactBeamState.maxBeams).first(where: { !busySlots.contains($0) })!
                     busySlots.insert(freeSlot)
                     pendingCopies.append((c.parentSlot, freeSlot, pos + 1))
                     nextActive.append(ActiveBeam(tokens: c.tokens, logP: c.logP, slot: freeSlot))
@@ -379,9 +389,12 @@ extension CompactEngine {
         func finalScore(_ f: (tokens: [Int], logP: Double)) -> Double {
             f.logP / pow(Double(max(f.tokens.count, 1)), lengthAlpha)
         }
-        let best = finished.max(by: { finalScore($0) < finalScore($1) })
+        // A text that reached the end token wins over one that the budget or the early stop cut short.
+        let ended = finished.filter { $0.tokens.last == cfg.eos }
+        let best = (ended.isEmpty ? finished : ended).max(by: { finalScore($0) < finalScore($1) })
         let bestText = best.map { detok.decode($0.tokens) } ?? greedyText
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
-        return Engine.BeamResult(text: bestText, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing)
+        return Engine.BeamResult(text: bestText, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing,
+                                 tokens: best?.tokens.count ?? greedyIds.count, reachedEnd: (best?.tokens ?? greedyIds).last == cfg.eos)
     }
 }

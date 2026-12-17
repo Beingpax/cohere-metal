@@ -54,21 +54,23 @@ The first run after a build takes a few seconds longer while macOS compiles the 
 
 ### Use the 2.15B model instead of Nano
 
-The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Nano remains the default. To export the larger checkpoint and select it for one run:
+The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Nano remains the default. To export the larger checkpoint at 8 bits and select it for one run:
 
 ```bash
-.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0
-COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full" .build/release/cohere-metal transcribe recording.m4a
+.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0 \
+    --encoder-quant q8 --decoder-quant q4 --out "$HOME/.cache/cohere-metal/full-q8q4"
+COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full-q8q4" .build/release/cohere-metal transcribe recording.m4a
 ```
 
-In Swift, pass the exported directory to `Engine(folder:)`. The default fp16 text weights occupy one 4.27 GB Metal buffer (just under 4 GiB). Word timestamps, forced alignment, the Neural Engine encoder and the separate 200 MB compact model are Nano-only. The other tables on this page describe Nano.
+In Swift, pass the exported directory to `Engine(folder:)`. The 8-bit version stores the encoder at 8 bits and the decoder at 4. It is as accurate as the fp16 one, is at least as fast on most clips, uses half the GPU memory, and includes the word timestamp and forced-alignment heads (layer 8 CTC + layer 24 word-boundary), so there is little reason to export fp16 (leave out the two `--…-quant` options and it goes to `~/.cache/cohere-metal/full` without alignment heads to stay under 4 GiB, unless `--include-alignment` is passed). The Neural Engine encoder and the separate 200 MB compact model remain Nano-only. The other tables on this page describe Nano.
 
-On the same M5 Pro, scored the same way, the 2.15B model makes fewer errors and runs about 3x slower than Nano:
+On the same M5 Pro, scored the same way and timed in one sitting, the 2.15B model makes fewer errors and runs about 3x slower than Nano:
 
 | | Model file | GPU memory | test-clean WER | test-other WER | test-clean speed | 87 s recording |
 |---|---|---|---|---|---|---|
-| Nano | 913 MB | 1,042 MB | 1.82% | 3.45% | 397x | about 165 ms |
-| 2.15B | 4.27 GB | 4,284 MB | 1.55% | 2.73% | 120x | 489 ms |
+| Nano | 913 MB | 965 MB | 1.82% | 3.45% | 421x | 161 ms |
+| **2.15B, 8-bit** | **2.15 GB** | **2,090 MB** | **1.54%** | **2.73%** | **152x** | **478 ms** |
+| 2.15B, fp16 | 4.27 GB | 4,192 MB | 1.55% | 2.73% | 133x | 491 ms |
 
 ## Smaller models
 
@@ -82,15 +84,15 @@ LibriSpeech, clean mode, scored the same way as the table above:
 | | Model file | GPU memory | test-clean WER | test-other WER |
 |---|---|---|---|---|
 | Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
-| cohere-metal, standard Nano | 913 MB | 1,042 MB | 1.82% | 3.45% |
-| **cohere-metal, 8-bit model** | **485 MB** | **589 MB** | **1.82%** | **3.47%** |
+| cohere-metal, standard Nano | 913 MB | 965 MB | 1.82% | 3.45% |
+| **cohere-metal, 8-bit model** | **485 MB** | **512 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
-| **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
+| **200 MB model with `--beam`** | **210 MB** | **266 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
 - **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
 - **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
-- `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
+- `--beam` takes a second look at words the model is unsure of, on about one clip in seven. It gains a little accuracy and costs about a quarter of the speed (about 280x on test-clean).
 - Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
 - `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
@@ -166,12 +168,12 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/align -F file=@clip.wav -F text="
 
 - **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`) and `timestamps`; it answers with `text`, `timing_ms`, and `words` when asked. `POST /v1/audio/align` takes a `file` and its `text`.
 - **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz mono PCM, as signed 16-bit little-endian samples, works with `Content-Type: audio/pcm`, up to 64 MiB per request (about 35 minutes of 16 kHz mono WAV).
-- **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from the 2.15B model, a clip too long to align), and `500` when the engine or GPU failed.
+- **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from an export without the timestamp heads, a clip too long to align), and `500` when the engine or GPU failed.
 - **Scope.** It listens on 127.0.0.1 by default and handles one request at a time, the same as one `Engine`. It has no authentication, so only bind it to another address on a network you trust.
 
 ## Word timestamps
 
-The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
+The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. Both heads read the same encoder pass. Following Whisper Notes’ approach, the CTC head scores only the transcript’s distinct labels and the blank. Forced alignment already knows the labels. When transcribing, the engine saves the CTC input and scores it once the text is ready.
 
 ```bash
 .build/release/cohere-metal transcribe --timestamps meeting.m4a   # JSON: {"text", "words": [{"text", "start", "end"}, ...]}

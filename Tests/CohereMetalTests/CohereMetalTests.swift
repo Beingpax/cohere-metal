@@ -42,6 +42,12 @@ final class CohereMetalTests: XCTestCase {
         XCTAssertTrue(Engine.hasLoop("in the morning in the morning in the morning in the morning in the morning"))
     }
 
+    func testTokenCapLeavesRoomForFastSpeech() {
+        // 80 ms per encoder frame: a second is 13 frames, the longest clip about 440
+        XCTAssertGreaterThanOrEqual(Engine.tokenCap(encoderFrames: 1), 16)
+        XCTAssertEqual(Engine.tokenCap(encoderFrames: 125), 266)  // 10 s: 25 tokens a second and 16 more
+    }
+
     func testPeakAmplitudeAndSilenceThreshold() {
         let silent = [Float](repeating: 0, count: 1600)
         XCTAssertEqual(Engine.peakAmplitude(silent[...]), 0)
@@ -90,6 +96,14 @@ final class CohereMetalTests: XCTestCase {
         let pcm = framed.dropFirst()
         pcm.withUnsafeBytes { XCTAssertEqual(Int(bitPattern: $0.baseAddress!) % 2, 1, "the slice should start at an odd address") }
         XCTAssertEqual(AudioLoader.fromPCM16(pcm), samples.map { Float($0) / 32768 })
+    }
+
+    func testLastAlignmentCapture() throws {
+        XCTAssertEqual(try AlignmentHeads.lastCapture(ctc: 8, boundary: 18, layers: 24), 18)
+        XCTAssertEqual(try AlignmentHeads.lastCapture(ctc: 23, boundary: 0, layers: 24), 23)
+        XCTAssertThrowsError(try AlignmentHeads.lastCapture(ctc: -1, boundary: 8, layers: 24))
+        XCTAssertThrowsError(try AlignmentHeads.lastCapture(ctc: 8, boundary: 24, layers: 24))
+        XCTAssertThrowsError(try AlignmentHeads.lastCapture(ctc: 8, boundary: 8, layers: 24))
     }
 
     func testWordTimesSplitAndForcedAlign() {

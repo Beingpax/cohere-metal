@@ -8,11 +8,15 @@ extension Engine {
         public let minMargin: Float
         public let didBeam: Bool
         public let timing: Timing
+        /// The tokens decoded for `text`, counted like `Timing.tokens`: the end token included when the decode reached it.
+        public let tokens: Int
+        /// Whether the text of every chunk ended with the end token. False when a chunk's text stopped at `max_length`,
+        /// or when no beam text ended within the beam budget.
+        public let reachedEnd: Bool
     }
 
     final class BeamState {
         static let maxBeams = 4
-        static let numSlots = 8
         let headFloat: Mat
         let decNextMargin: MTLComputePipelineState
         let copyKVBeam: MTLComputePipelineState
@@ -25,61 +29,80 @@ extension Engine {
         let beamTokens: [MTLBuffer]
         let beamState: [MTLBuffer]
 
+        // Only surviving parents keep their slots. Each additional child needs one more, so
+        // maxBeams slots suffice. The greedy pass has finished before slot zero is reused.
+        static func cacheSlots(reusing greedy: MTLBuffer, bytes: Int) -> [MTLBuffer] {
+            [greedy] + (1..<maxBeams).map { _ in greedy.device.makeBuffer(length: bytes, options: .storageModePrivate)! }
+        }
+
         init(engine: Engine) throws {
-            // The beam re-reads the output layer as 4-bit; an int8 head (--decoder-quant q8 or int4: false) isn't supported.
-            guard engine.int4Roles.contains(.head) else { throw EngineError.badModel("--beam needs the decoder's output layer at 4 bits") }
             let gpu = engine.gpu
             let dc = engine.cfg.decoder
             let K = dc.dim
-            let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
-                                        bools: [2: true, 4: true, 5: true, 6: false])
-            let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
-            headFloat = Mat(wBuf: engine.dec.head.wBuf, q: engine.dec.head.q, s: engine.dec.head.s, pipeline: pipe,
-                            perGroup: 16, threads: 256, tgBytes: tgBytes,
-                            multiRow: engine.dec.head.multiRow, multiPerGroup: 8, multiThreads: 256)
+            let head = engine.dec.head
+            if engine.int4Roles.contains(.head) {
+                let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
+                                            bools: [2: true, 4: true, 5: true, 6: false])
+                let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
+                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
+                                perGroup: 16, threads: 256, tgBytes: tgBytes,
+                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
+            } else {
+                // Same rows per threadgroup as the output layer's own kernel: the single-row decode dispatches this
+                // copy from the indirect slot that `head.perGroup` sizes.
+                let pipe = try gpu.pipeline("gemv_q8_r\(head.perGroup / 8)", ints: [0: Epi.float.rawValue],
+                                            bools: [2: true, 4: true, 6: false])
+                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
+                                perGroup: head.perGroup, threads: 256, tgBytes: 16,
+                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
+            }
             decNextMargin = try gpu.pipeline("dec_next_margin")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
-            // Build word-only token mask from vocab.json (ignore punctuation/whitespace-only tokens in margin gate)
-            var isWord = [UInt8](repeating: 1, count: dc.vocab)
-            let vocabURL = engine.model.folder.appendingPathComponent("vocab.json")
-            if let data = try? Data(contentsOf: vocabURL),
-               let pieces = try? JSONDecoder().decode([String].self, from: data) {
-                for (i, s) in pieces.enumerated() where i < dc.vocab {
-                    if i == engine.cfg.eos { isWord[i] = 1; continue }
-                    let hasAlnum = s.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-                    isWord[i] = hasAlnum ? 1 : 0
-                }
-            }
+            let isWord = engine.detok.wordMask(vocab: dc.vocab, eos: engine.cfg.eos)
             let dev = gpu.device
             isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
             logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
             marginsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
             let kvBytes = dc.layers * dc.kv_heads * engine.maxLen * dc.head_dim * 2
-            beamK = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
-            beamV = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
+            beamK = Self.cacheSlots(reusing: engine.cacheK, bytes: kvBytes)
+            beamV = Self.cacheSlots(reusing: engine.cacheV, bytes: kvBytes)
             beamLogits = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)! }
             beamTokens = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)! }
             beamState = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: 32, options: .storageModeShared)! }
         }
     }
 
+    /// Builds the beam search's pipelines and buffers, which the first `transcribeBeam` call builds otherwise.
+    public func prepareBeamSearch() throws {
+        if beamState == nil { beamState = try BeamState(engine: self) }
+    }
+
     /// Word-Only Uncertainty-Gated Length-Normalized Micro-Beam Search (opt-in via `--beam`, OFF by default).
     /// Confident clips (word min_margin >= marginTau, ~90% of clips) pay ~0 extra compute; uncertain clips
     /// run Beam-4 directly from the already-computed `crossKV` with Wu et al. length normalization (`alpha = 0.8`).
+    /// `maxBeamTokens` caps the tokens of a beam text, end token included. Without it, the beams get 24 steps more than
+    /// the greedy text, and at least 32. `isCancelled` is read before each chunk and between decoder steps; when it
+    /// returns true, the search stops and throws `CancellationError`.
     public func transcribeBeam(_ audio: [Float], mode: Mode = .clean, language: String = "en",
-                               beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8) throws -> BeamResult {
-        if beamState == nil { beamState = try BeamState(engine: self) }
+                               beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
+                               maxBeamTokens: Int? = nil, isCancelled: () -> Bool = { false }) throws -> BeamResult {
+        try prepareBeamSearch()
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = [], greedyTexts: [String] = []
         var minMargin: Float = 1e9, anyBeam = false
         var totalTiming = Timing()
+        var tokens = 0
+        var reachedEnd = true
         for chunk in chunks {
             guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
-            let r = try transcribeChunkBeam(chunk, mode: mode, language: language,
-                                            beamWidth: beamWidth, marginTau: marginTau, lengthAlpha: lengthAlpha)
+            if isCancelled() { throw CancellationError() }
+            let r = try transcribeChunkBeam(chunk, mode: mode, language: language, beamWidth: beamWidth, marginTau: marginTau,
+                                            lengthAlpha: lengthAlpha, maxBeamTokens: maxBeamTokens, isCancelled: isCancelled)
             totalTiming.add(r.timing)
+            tokens += r.tokens
+            reachedEnd = reachedEnd && r.reachedEnd
             if !r.text.isEmpty { texts.append(r.text) }
             if !r.greedyText.isEmpty { greedyTexts.append(r.greedyText) }
             if r.minMargin < minMargin { minMargin = r.minMargin }
@@ -87,7 +110,7 @@ extension Engine {
         }
         let sep = Engine.separator(language)
         return BeamResult(text: texts.joined(separator: sep), greedyText: greedyTexts.joined(separator: sep),
-                          minMargin: minMargin, didBeam: anyBeam, timing: totalTiming)
+                          minMargin: minMargin, didBeam: anyBeam, timing: totalTiming, tokens: tokens, reachedEnd: reachedEnd)
     }
 
     private func encodeGreedyMarginSteps(_ pass: Pass, bs: BeamState, count: Int, S: Int, firstRows: Int) {
@@ -256,11 +279,13 @@ extension Engine {
         return (0..<k).map { (topIds[$0], Double(topVals[$0]) - lse) }
     }
 
-    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Mode, language: String,
-                                     beamWidth: Int, marginTau: Float, lengthAlpha: Double) throws -> BeamResult {
+    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Mode, language: String, beamWidth: Int, marginTau: Float,
+                                     lengthAlpha: Double, maxBeamTokens: Int?, isCancelled: () -> Bool) throws -> BeamResult {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing) }
+        guard T >= 2 else {
+            return BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing, tokens: 0, reachedEnd: true)
+        }
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported lang \(language)") }
         let bs = beamState!
         let B = min(max(beamWidth, 1), BeamState.maxBeams)
@@ -286,13 +311,15 @@ extension Engine {
         pass.end()
         cb.commit()
 
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
+        var cancelled = false
         while encodedSteps < maxSteps && st[1] == 0 {
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
             if st[1] != 0 { break }
+            if isCancelled() { cancelled = true; break }
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let sp = Pass(cbStep, profiler: profiler)
@@ -304,6 +331,7 @@ extension Engine {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
+        if cancelled { throw CancellationError() }
 
         let count = Int(st[0]) + 2
         let greedyIds = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
@@ -315,7 +343,8 @@ extension Engine {
 
         if minMargin >= marginTau || B <= 1 {
             timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
-            return BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing)
+            return BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing,
+                              tokens: greedyIds.count, reachedEnd: greedyIds.last == cfg.eos)
         }
 
         // Uncertain word detected -> Beam-B search directly over already-computed crossKV!
@@ -344,7 +373,7 @@ extension Engine {
                 let slot: Int
                 if idx == 0 { slot = 0 }
                 else {
-                    slot = (0..<BeamState.numSlots).first(where: { !usedSlots.contains($0) })!
+                    slot = (0..<BeamState.maxBeams).first(where: { !usedSlots.contains($0) })!
                     usedSlots.insert(slot)
                     pendingCopies.append((0, slot, prompt.count))
                 }
@@ -352,9 +381,11 @@ extension Engine {
             }
         }
 
-        let maxBeamSteps = min(maxSteps, max(greedyIds.count + 24, 32))
+        // Each step adds one token to a beam that holds one after the first expansion.
+        let maxBeamSteps = min(maxSteps, maxBeamTokens.map { max($0 - 1, 0) } ?? max(greedyIds.count + 24, 32))
         var step = 0
         while !active.isEmpty && step < maxBeamSteps {
+            if isCancelled() { throw CancellationError() }
             let pos = prompt.count + step
             let cbB = gpu.queue.makeCommandBuffer()!
             let passB = Pass(cbB, profiler: profiler)
@@ -410,7 +441,7 @@ extension Engine {
                     assignedReuse.insert(prop.parentSlot)
                     nextActive.append(ActiveBeam(tokens: prop.tokens, logP: prop.logP, slot: prop.parentSlot))
                 } else {
-                    let freeSlot = (0..<BeamState.numSlots).first(where: { !busySlots.contains($0) })!
+                    let freeSlot = (0..<BeamState.maxBeams).first(where: { !busySlots.contains($0) })!
                     busySlots.insert(freeSlot)
                     pendingCopies.append((prop.parentSlot, freeSlot, pos + 1))
                     nextActive.append(ActiveBeam(tokens: prop.tokens, logP: prop.logP, slot: freeSlot))
@@ -424,9 +455,12 @@ extension Engine {
         func normScore(_ f: (tokens: [Int], logP: Double)) -> Double {
             f.logP / pow(Double(max(f.tokens.count, 1)), lengthAlpha)
         }
-        let best = finished.max { normScore($0) < normScore($1) }
+        // A text that reached the end token wins over one that the budget or the early stop cut short.
+        let ended = finished.filter { $0.tokens.last == cfg.eos }
+        let best = (ended.isEmpty ? finished : ended).max { normScore($0) < normScore($1) }
         let winner = best.map { detok.decode($0.tokens) } ?? greedyText
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
-        return BeamResult(text: winner, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing)
+        return BeamResult(text: winner, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing,
+                          tokens: best?.tokens.count ?? greedyIds.count, reachedEnd: (best?.tokens ?? greedyIds).last == cfg.eos)
     }
 }
