@@ -185,31 +185,27 @@ final class AlignmentHeadsTests: XCTestCase {
             heads.capture(pass, layer: 8, x: x8Buf, rows: T3)
             heads.capture(pass, layer: spec.boundary, x: xBBuf, rows: T3)
             heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: statsBuf)
+            let ids = [0, classes - 2, 64, 5, 33, heads.config.blank]
+            try heads.encodeCTC(pass, classes: ids, T3: T3)
             pass.end()
             cb.commit()
             cb.waitUntilCompleted()
             if let err = cb.error { throw err }
             XCTAssertEqual(cb.status, .completed)
 
-            // Verify CTC logits and LSE against CPU fp32 reference on fp16-rounded inputs/weights.
+            // Verify the selected CTC logits against a CPU fp32 reference on fp16-rounded inputs/weights. At most
+            // two labels per encoder frame, plus blank, can be scored.
             let ctcW = weights["align.ctc.w"]!
             let ctcB = weights["align.ctc.b"]!
             let x8h = x8.map { Float(Float16($0)) }
             let gotLogits = heads.logits.contents().assumingMemoryBound(to: Float.self)
-            let gotLSE = heads.lse.contents().assumingMemoryBound(to: Float.self)
             var maxLogitErr: Float = 0
             for t in 0..<T3 {
-                var rowMax: Float = -.infinity
-                var expectedRow = [Float](repeating: 0, count: classes)
-                for c in 0..<classes {
+                for (j, c) in ids.enumerated() {
                     var acc = ctcB[c]
                     for k in 0..<spec.dim { acc += x8h[t * spec.dim + k] * ctcW[c * spec.dim + k] }
-                    expectedRow[c] = acc
-                    rowMax = max(rowMax, acc)
-                    maxLogitErr = max(maxLogitErr, abs(gotLogits[t * classes + c] - acc))
+                    maxLogitErr = max(maxLogitErr, abs(gotLogits[t * ids.count + j] - acc))
                 }
-                let expectedLSE = rowMax + log(expectedRow.reduce(Float(0)) { $0 + exp($1 - rowMax) })
-                XCTAssertEqual(gotLSE[t], expectedLSE, accuracy: 0.02, "LSE D=\(spec.dim) t=\(t)")
             }
             XCTAssertLessThan(maxLogitErr, 0.02, "CTC logits D=\(spec.dim)")
 
