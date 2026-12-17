@@ -690,7 +690,7 @@ public final class Engine {
 
     /// One chunk's text, its timing, and whether the decoder ran to its length cap without an end token.
     /// `heads`: capture the CTC input and run the boundary head. CTC scoring waits for the decoded text.
-    /// They read encoder blocks 8 and 18, which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
+    /// They read two encoder blocks (8 and 18 on Nano, 8 and 24 on the 2.15B model), which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
     func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
         -> (String, Timing, Bool) {
         var timing = Timing()
