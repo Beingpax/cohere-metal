@@ -42,12 +42,16 @@ final class AlignmentHeads {
         guard model.config.encoder.dim == 768 || model.config.encoder.dim == 1280 else {
             throw EngineError.badModel("word timestamps and forced alignment expect encoder.dim 768 or 1280")
         }
-        guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align,
-              model.entries["align.ctc.w"] != nil else {
+        // Asking an export made without the heads for word times is the caller's choice to change; a bundle that
+        // describes the heads but lacks their weights is damaged.
+        guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align else {
             let hint = model.config.encoder.dim == 1280
                 ? "re-export with tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0 --encoder-quant q8 (or --include-alignment on devices with >4 GiB Metal buffers)"
                 : "run tools/export.py again"
-            throw EngineError.badModel("this export has no word timestamp heads; \(hint)")
+            throw EngineError.unsupported("this export has no word timestamp heads; \(hint)")
+        }
+        guard model.entries["align.ctc.w"] != nil else {
+            throw EngineError.badModel("index.json describes word timestamp heads but their weights are missing")
         }
         guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations.count == 4,
               (0..<model.config.encoder.layers).contains(align.ctc_layer),
