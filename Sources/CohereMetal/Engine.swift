@@ -70,11 +70,13 @@ public final class Engine {
     /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
     /// quantized this is what the bundle holds, whatever `int4` asked for at init.
     public private(set) var int4Roles: Set<Role> = []
+    /// True when the bundle's q4b16 encoder weights were expanded to int8 once at load rather than before each multiply.
+    public private(set) var preexpandedQ4B16 = false
     /// How the bundle stores the encoder blocks' matrices: "fp16", "int8", or "mixed" when it holds both.
     public var encoderWeights: String {
         let matrices = ["ff1.gu.w", "ff1.down.w", "attn.qkv.w", "attn.o.w", "conv.pw1.w", "conv.pw2.w", "ff2.gu.w", "ff2.down.w"]
         let types = Set((0..<cfg.encoder.layers).flatMap { layer in matrices.map { model.entries["enc.\(layer).\($0)"]!.dtype } })
-        return types == ["i8"] ? "int8" : types == ["f16"] ? "fp16" : "mixed"
+        return types == ["i8"] ? "int8" : types == ["f16"] ? "fp16" : types == ["q4b16"] ? "q4b16" : "mixed"
     }
     var dec: DecoderRefs!
     var encRefs: EncoderRefs!
@@ -383,8 +385,15 @@ public final class Engine {
         case splitK(split: MTLComputePipelineState, reduce: MTLComputePipelineState, tm: Int, tn: Int, sgs: Int, sk: Int)
     }
 
+    /// A q4b16 matrix to expand to int8 in `wBuf` just before its multiply.
+    struct Expand {
+        let pipeline: MTLComputePipelineState
+        let weights: Int, blocks: Int, count: Int
+    }
+
     struct GemmMat {
         let wBuf: MTLBuffer, w: Int, b: Int, s: Int  // s >= 0 when weights are int8 (per-row fp32 scales at offset s)
+        var expand: Expand? = nil
         let fullM5: Bool
         let opXS, opS, opM, opML, opL, opXL: GemmOp
 
@@ -438,13 +447,66 @@ public final class Engine {
     private var fullM5: Bool { cfg.encoder.dim == 1280 && gpu.profile == .apple10Compact }
     private var gemmSamples: [Int] { fullM5 ? [38, 61, 75, 93, 120, 400] : [38, 75, 138, 213, 400, 4600] }
 
+    /// On Macs with at least this much GPU working set, q4b16 encoder weights expand to int8 once at load.
+    static let preexpandWorkingSet: UInt64 = 32 << 30
+    /// Overrides the working-set rule above; nil decides by it.
+    public static var preexpandQ4B16: Bool?
+
+    /// Where each q4b16 matrix's int8 copy lives: one buffer for all of them, expanded once at load, or else a
+    /// workspace the size of the largest, refilled before every multiply.
+    private func q4b16Weights() throws -> (buffer: MTLBuffer, offsets: [String: Int])? {
+        let compact = model.entries.filter { $0.value.dtype == "q4b16" }.sorted { $0.key < $1.key }
+        guard !compact.isEmpty else { return nil }
+        let expand = try gpu.pipeline("expand_q4b16")
+        var offsets: [String: Int] = [:], total = 0
+        for (name, entry) in compact {
+            offsets[name] = total
+            total = (total + entry.shape[0] * entry.shape[1] + 255) & ~255
+        }
+        let wanted = Engine.preexpandQ4B16 ?? (gpu.device.recommendedMaxWorkingSetSize >= Engine.preexpandWorkingSet)
+        if wanted, total <= gpu.device.maxBufferLength,
+           let buffer = gpu.device.makeBuffer(length: total, options: .storageModePrivate),
+           let cb = gpu.queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() {
+            e.setComputePipelineState(expand)
+            for (name, entry) in compact {
+                encodeExpand(e, Expand(pipeline: expand, weights: entry.offset, blocks: model.offset(name + ".blocks"),
+                                       count: entry.shape[0] * entry.shape[1] / 16), into: buffer, at: offsets[name]!)
+            }
+            e.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if cb.error == nil {
+                preexpandedQ4B16 = true
+                return (buffer, offsets)
+            }
+        }
+        let largest = compact.map { $0.value.shape[0] * $0.value.shape[1] }.max()!
+        guard let workspace = gpu.device.makeBuffer(length: largest, options: .storageModePrivate) else {
+            throw EngineError.badModel("could not allocate the q4b16 workspace")
+        }
+        return (workspace, [:])
+    }
+
+    private func encodeExpand(_ e: MTLComputeCommandEncoder, _ x: Expand, into buffer: MTLBuffer, at offset: Int) {
+        var count = UInt32(x.count)
+        e.setComputePipelineState(x.pipeline)
+        e.setBuffer(model.buffer, offset: x.weights, index: 0)
+        e.setBuffer(model.buffer, offset: x.blocks, index: 1)
+        e.setBuffer(buffer, offset: offset, index: 2)
+        e.setBytes(&count, length: 4, index: 3)
+        e.dispatchThreads(MTLSize(width: x.count, height: 1, depth: 1),
+                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
         let samples = gemmSamples
+        let compact = try q4b16Weights()
         func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
-            let isQ8 = model.entries[wt]?.dtype == "i8"
+            let isCompact = model.entries[wt]?.dtype == "q4b16"
+            let isQ8 = model.entries[wt]?.dtype == "i8" || isCompact
             let scaleOff = isQ8 ? model.offset(wt + ".s") : -1
             let prefix = isQ8 ? "gemm_q8" : "gemm"
             func makeOp(_ M: Int) throws -> GemmOp {
@@ -457,11 +519,24 @@ public final class Engine {
                 let p = try gpu.pipeline("\(prefix)_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
                 return .single(p, tm: t.0, tn: t.1, sgs: t.2)
             }
-            return GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
-                           b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
-                           fullM5: fullM5,
-                           opXS: try makeOp(samples[0]), opS: try makeOp(samples[1]), opM: try makeOp(samples[2]),
-                           opML: try makeOp(samples[3]), opL: try makeOp(samples[4]), opXL: try makeOp(samples[5]))
+            var mat = GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
+                              b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
+                              fullM5: fullM5,
+                              opXS: try makeOp(samples[0]), opS: try makeOp(samples[1]), opM: try makeOp(samples[2]),
+                              opML: try makeOp(samples[3]), opL: try makeOp(samples[4]), opXL: try makeOp(samples[5]))
+            if isCompact, let compact, let entry = model.entries[wt] {
+                if let offset = compact.offsets[wt] {
+                    mat = GemmMat(wBuf: compact.buffer, w: offset, b: mat.b, s: mat.s, fullM5: mat.fullM5,
+                                  opXS: mat.opXS, opS: mat.opS, opM: mat.opM, opML: mat.opML, opL: mat.opL, opXL: mat.opXL)
+                } else {
+                    mat = GemmMat(wBuf: compact.buffer, w: 0, b: mat.b, s: mat.s,
+                                  expand: Expand(pipeline: try gpu.pipeline("expand_q4b16"), weights: entry.offset,
+                                                 blocks: model.offset(wt + ".blocks"), count: entry.shape[0] * entry.shape[1] / 16),
+                                  fullM5: mat.fullM5,
+                                  opXS: mat.opXS, opS: mat.opS, opM: mat.opM, opML: mat.opML, opL: mat.opL, opXL: mat.opXL)
+                }
+            }
+            return mat
         }
         let layers = try (0..<c.layers).map { i in
             let o = "enc.\(i)."
@@ -1171,6 +1246,9 @@ public final class Engine {
     func gemm(_ pass: Pass, _ label: String, x: (MTLBuffer, Int), mat: GemmMat, out: (MTLBuffer, Int),
                       M: Int, N: Int, K: Int, scale: Float = 1) {
         var params = (Int32(M), Int32(N), Int32(K), scale)
+        if let expand = mat.expand {
+            encodeExpand(pass.begin("expand q4b16"), expand, into: mat.wBuf, at: mat.w)
+        }
         switch mat.pick(M) {
         case let .splitK(pSplit, pRed, tm, tn, sgs, sk):
             var e = pass.begin(label)
@@ -1585,7 +1663,7 @@ public final class Engine {
 
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
     private func warmPipelines() throws {
-        let encQ8 = model.entries["enc.0.ff1.gu.w"]?.dtype == "i8"
+        let encQ8 = ["i8", "q4b16"].contains(model.entries["enc.0.ff1.gu.w"]?.dtype ?? "")
         let D = cfg.encoder.dim, F = cfg.encoder.ffn
         let shapes: [(N: Int, K: Int, epi: Epi, bias: Bool, q8: Bool)] = [
             (256, 256, .silu, true, false), (D, 4096, .float, true, false),

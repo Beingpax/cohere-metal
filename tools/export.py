@@ -81,6 +81,29 @@ def quantize_q4(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return packed, sm
 
 
+def quantize_q4b16(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Signed 4-bit weights in blocks of 16, each block with a u8 scale relative to its row's widest block.
+
+    Kernels.metal expand_q4b16 turns a weight back into int8 as rint(q * block), so the int8 GEMM's per-row scale is
+    row_peak * 7 / 127 / 255 * 255 = row_peak * 7 / 127. Block scales are refined twice by least squares.
+    """
+    x = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+    rows, cols = x.shape
+    if cols % 16:
+        raise ValueError("q4b16 needs a multiple of 16 columns")
+    x = x.reshape(rows, cols // 16, 16)
+    scale = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 7
+    for _ in range(2):
+        q = (x / scale).round().clamp(-7, 7)
+        scale = ((x * q).sum(-1, keepdim=True) / (q * q).sum(-1, keepdim=True).clamp_min(1)).clamp_min(1e-12)
+    peak = scale.amax(dim=1, keepdim=True)
+    blocks = (scale * (255 / peak)).round().clamp(1, 255)
+    q = (x / (blocks * (peak / 255))).round().clamp(-7, 7).to(torch.int8)
+    packed = ((q[..., ::2] & 15) | (q[..., 1::2] << 4)).to(torch.uint8).reshape(rows, cols // 2)
+    return (np.ascontiguousarray(packed.numpy()), np.ascontiguousarray(blocks.to(torch.uint8).reshape(rows, cols // 16).numpy()),
+            np.ascontiguousarray((peak * (7 / 127)).reshape(rows).numpy().astype(np.float32)))
+
+
 def should_export_alignment(
     bundle: str,
     encoder_quant: str,
@@ -103,8 +126,9 @@ def main() -> None:
     parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
     parser.add_argument("--out", type=Path, help="output directory (default: ~/.cache/cohere-metal/nano or full)")
     parser.add_argument("--model-name", default=None, help="Override model identifier written to index.json")
-    parser.add_argument("--encoder-quant", choices=("fp16", "q8"), default="fp16",
-                        help="Encoder Conformer linear weight format (fp16 default, q8 uses native Metal 4 int8 matmul2d)")
+    parser.add_argument("--encoder-quant", choices=("fp16", "q8", "q4b16"), default="fp16",
+                        help="Encoder Conformer linear weight format (fp16 default, q8 uses native Metal 4 int8 matmul2d, "
+                             "q4b16 stores 4 bits a weight and expands to int8 on the GPU)")
     parser.add_argument("--decoder-quant", choices=("fp16", "q4", "q8", "mixed"), default="fp16",
                         help="Decoder weight format (fp16 quantizes at load; q4/q8/mixed pre-pack zero-copy in weights.bin)")
     align_group = parser.add_mutually_exclusive_group()
@@ -148,6 +172,11 @@ def main() -> None:
             q, s = quantize_i8(arr)
             tensors[name] = (q, "i8", list(arr.shape))
             tensors[name + ".s"] = (s, "f32", list(s.shape))
+        elif dtype == "q4b16":
+            packed, blocks, scale = quantize_q4b16(arr)
+            tensors[name] = (packed, "q4b16", list(arr.shape))
+            tensors[name + ".blocks"] = (blocks, "u8", list(blocks.shape))
+            tensors[name + ".s"] = (scale, "f32", list(scale.shape))
         elif dtype == "q4":
             packed, sm = quantize_q4(arr)
             tensors[name] = (packed, "q4", list(arr.shape))
@@ -156,7 +185,7 @@ def main() -> None:
             raise ValueError(f"unsupported dtype {dtype}")
 
     def enc_dtype() -> str:
-        return "i8" if args.encoder_quant == "q8" else "f16"
+        return {"fp16": "f16", "q8": "i8", "q4b16": "q4b16"}[args.encoder_quant]
 
     def dec_dtype(role: str) -> str:
         if args.decoder_quant == "fp16":

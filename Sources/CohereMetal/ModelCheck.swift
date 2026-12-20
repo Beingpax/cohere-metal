@@ -76,7 +76,7 @@ extension Model {
         for (name, entry) in entries {
             let bytes: Int
             switch entry.dtype {
-            case "f32", "f16", "i8":
+            case "f32", "f16", "i8", "u8":
                 let size = entry.dtype == "f32" ? 4 : entry.dtype == "f16" ? 2 : 1
                 var prod = size
                 for dim in entry.shape {
@@ -86,6 +86,13 @@ extension Model {
                     prod = next
                 }
                 bytes = prod
+            case "q4b16":
+                guard entry.shape.count == 2, entry.shape[0] > 0, entry.shape[1] > 0, entry.shape[1] % 16 == 0 else {
+                    throw fail("\(name) has invalid q4b16 shape \(entry.shape)")
+                }
+                let (elems, overflow) = entry.shape[0].multipliedReportingOverflow(by: entry.shape[1] / 2)
+                guard !overflow else { throw fail("\(name) is too large") }
+                bytes = elems
             case "q4":
                 guard entry.shape.count == 2, entry.shape[0] > 0, entry.shape[1] > 0, entry.shape[1] % 32 == 0 else {
                     throw fail("\(name) has invalid q4 shape \(entry.shape)")
@@ -104,7 +111,13 @@ extension Model {
         func checkQuantScale(_ name: String, entry: Entry) throws {
             let sName = name + ".s"
             guard let sEntry = entries[sName] else { throw fail("missing scale tensor \(sName)") }
-            if entry.dtype == "i8" {
+            if entry.dtype == "q4b16" {
+                let bName = name + ".blocks", wantBlocks = [entry.shape[0], entry.shape[1] / 16]
+                guard let bEntry = entries[bName], bEntry.dtype == "u8", bEntry.shape == wantBlocks else {
+                    throw fail("\(bName) is missing or not u8 \(wantBlocks)")
+                }
+            }
+            if entry.dtype == "i8" || entry.dtype == "q4b16" {
                 guard sEntry.dtype == "f32", sEntry.shape == [entry.shape[0]] else {
                     throw fail("\(sName) is \(sEntry.dtype) \(sEntry.shape), expected f32 [\([entry.shape[0]][0])]")
                 }
@@ -126,11 +139,11 @@ extension Model {
                 let name = layers == 1 && !pattern.contains(".N.") ? pattern : pattern.replacingOccurrences(of: ".N.", with: ".\(layer).")
                 guard let entry = entries[name] else { throw fail("missing tensor \(name)") }
                 let dtypeOK = entry.dtype == want.dtype
-                    || (allowEncQ8 && entry.dtype == "i8")
+                    || (allowEncQ8 && (entry.dtype == "i8" || entry.dtype == "q4b16"))
                     || (allowDecQuant && (entry.dtype == "i8" || entry.dtype == "q4"))
                 guard entry.shape == want.shape, dtypeOK
                 else { throw fail("\(name) is \(entry.dtype) \(entry.shape), expected \(want.dtype) \(want.shape)") }
-                if entry.dtype == "i8" || entry.dtype == "q4" {
+                if entry.dtype == "i8" || entry.dtype == "q4" || entry.dtype == "q4b16" {
                     try checkQuantScale(name, entry: entry)
                 }
                 // A decoder matrix must be stored the same way in every layer. The engine sizes each step's dispatches
