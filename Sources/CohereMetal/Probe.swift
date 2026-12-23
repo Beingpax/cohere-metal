@@ -2,6 +2,8 @@ import Accelerate
 import Foundation
 import Metal
 
+// Intel Macs have no Float16.
+#if arch(arm64)
 /// Checks the sequence matrix multiply against the CPU for each tile, and times it with weights streamed from memory
 /// (a pool of copies larger than the GPU's caches, as in a real encoder pass). Development only.
 public enum GemmProbe {
@@ -275,3 +277,4 @@ public enum GemvProbe {
         print(line)
     }
 }
+#endif

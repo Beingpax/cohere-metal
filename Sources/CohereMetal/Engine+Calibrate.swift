@@ -2,6 +2,8 @@ import Accelerate
 import Foundation
 import Metal
 
+// Intel Macs have no Float16.
+#if arch(arm64)
 extension Engine {
     /// Accumulates exact activation Hessians H = X^T X for all 192 encoder linear matrices
     /// (8 per layer x 24 layers) using Apple AMX-accelerated BLAS `cblas_ssyrk` on unlabeled calibration clips.
@@ -265,3 +267,4 @@ extension Engine {
         gemm(pass, "ff2 down", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
     }
 }
+#endif

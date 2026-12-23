@@ -462,6 +462,8 @@ do {
                      + "%.2f s aligning on the CPU): %+.1f%% time", clips.count, audioS, audioS / off, off, audioS / on, on, align,
                      (on / off - 1) * 100))
 
+    // Intel Macs have no Float16.
+    #if arch(arm64)
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
         // Pass "quick" for representative shapes, "q8" to benchmark native Metal 4 int8 encoder GEMM.
@@ -503,6 +505,7 @@ do {
         for (N, K, paired) in [(1024, 1024, false), (2048, 1024, false), (3072, 1024, true), (1024, 3072, false), (16384, 1024, false), (32768, 1024, false), (98304, 1024, false)] {
             try GemvProbe.run(gpu: gpu, N: N, K: K, paired: paired)
         }
+    #endif
 
     case "stepbench":
         // stepbench [config...]: GPU time per decoder step. Each config is "<int4 roles, all or none>/<role=rows,...>";
@@ -558,6 +561,7 @@ do {
                          t.encoder * 1000, t.decoder * 1000))
         }
 
+    #if arch(arm64)
     case "calibrate":
         guard let manifest = option("--manifest", in: args), let outDir = option("--out", in: args) else { fail(usage) }
         let limit = Int(option("--limit", in: args) ?? "160") ?? 160
@@ -575,6 +579,7 @@ do {
         let t0 = Date()
         try engine.collectEncoderHessians(clips, outDir: URL(fileURLWithPath: outDir, isDirectory: true))
         print(String(format: "Calibration complete in %.1f s", Date().timeIntervalSince(t0)))
+    #endif
 
     case "membench":
         func memStats() -> (physMB: Double, rssMB: Double) {
